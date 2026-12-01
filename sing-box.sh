@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # 当前脚本版本号
-VERSION='v1.3.31 (2026.11.27)'
+VERSION='v1.3.31 (2026.11.30)'
 
 # Github 反代加速代理
 GITHUB_PROXY=('https://ghproxy.lvedong.eu.org/' 'https://accel.cloudflare.nyc.mn/')
@@ -22,7 +22,7 @@ NODE_TAG=("xtls-reality" "hysteria2" "tuic" "ShadowTLS" "shadowsocks" "trojan" "
 CONSECUTIVE_PORTS=${#PROTOCOL_LIST[@]}
 CDN_DOMAIN=("openai.com" "staticdelivery.nexusmods.com" "www.shopify.com" "cdn.204910.best" "xin.usfox.qzz.io" "saas.sin.fan" "nrt.xxxxxxxx.nyc.mn" "cf.877771.xyz" "nrtcfdns.zone.id" "cloudflare-ip.mofashi.ltd")
 SUBSCRIBE_TEMPLATE="https://raw.githubusercontent.com/fscarmen/client_template/main"
-DEFAULT_NEWEST_VERSION='1.15.0-alpha.14'
+DEFAULT_NEWEST_VERSION='1.15.0-alpha.15'
 IP_API_NODES=('https://ip.cloudflare.now.cc' 'https://ip.cloudflare.nyc.mn')
 FINGER_PRINT='chrome'
 STEP_NUM=0      # 当前步骤编号（安装流程中动态递增）
@@ -613,7 +613,7 @@ check_chatgpt() {
   local CHECK_STACK=$1
   local UA_BROWSER="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
   local UA_SEC_CH_UA='"Google Chrome";v="125", "Chromium";v="125", "Not.A/Brand";v="24"'
-  wget --help | grep -q '\-\-ciphers' && local IS_CIPHERS=is_ciphers
+  wget --help | grep -qe '--ciphers' && local IS_CIPHERS=is_ciphers
 
   # 首先检查API访问
   local CHECK_RESULT1=$(wget --timeout=2 --tries=2 --retry-connrefused --waitretry=5 ${CHECK_STACK} -qO- --content-on-error --header='authority: api.openai.com' --header='accept: */*' --header='accept-language: en-US,en;q=0.9' --header='authorization: Bearer null' --header='content-type: application/json' --header='origin: https://platform.openai.com' --header='referer: https://platform.openai.com/' --header="sec-ch-ua: ${UA_SEC_CH_UA}" --header='sec-ch-ua-mobile: ?0' --header='sec-ch-ua-platform: "Windows"' --header='sec-fetch-dest: empty' --header='sec-fetch-mode: cors' --header='sec-fetch-site: same-site' --user-agent="${UA_BROWSER}" 'https://api.openai.com/compliance/cookie_requirements')
@@ -2411,11 +2411,11 @@ detect_argo_service() {
   else
     ARGO_CONTENT=$(grep '^ExecStart' "${ARGO_DAEMON_FILE}" 2>/dev/null)
   fi
-  if grep -q '\--token' <<< "$ARGO_CONTENT"; then
+  if grep -qe '--token' <<< "$ARGO_CONTENT"; then
     ARGO_TYPE=is_token_argo
-  elif grep -q '\--config' <<< "$ARGO_CONTENT"; then
+  elif grep -qe '--config' <<< "$ARGO_CONTENT"; then
     ARGO_TYPE=is_json_argo
-  elif grep -q '\--url' <<< "$ARGO_CONTENT"; then
+  elif grep -qe '--url' <<< "$ARGO_CONTENT"; then
     ARGO_TYPE=is_quicktunnel_argo
   fi
 
@@ -2590,8 +2590,25 @@ nginx_run() {
 }
 
 nginx_stop() {
-  local NGINX_PID=$(ps -eo pid,args | awk -v work_dir="$WORK_DIR" '$0~(work_dir"/nginx.conf"){print $1;exit}')
-  ss -nltp | sed -n "/pid=$NGINX_PID,/ s/,/ /gp" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u | xargs kill -9 >/dev/null 2>&1
+  local _NGINX_PID='' _CMDLINE=''
+  # 1) pidfile 优先：read/kill 均为 builtin，正常路径 0 fork，
+  #    避免进程数吃紧（如 LXC pids.max 偏小）时 ss/ps 多级管道撞 fork: retry。
+  IFS= read -r _NGINX_PID < /var/run/nginx.pid 2>/dev/null
+  if [[ "$_NGINX_PID" =~ ^[0-9]+$ ]]; then
+    # 校验确属本脚本实例（nginx 会改写 argv title），避免误杀同机其他 nginx
+    IFS= read -r -d '' _CMDLINE < "/proc/${_NGINX_PID}/cmdline" 2>/dev/null
+    [[ "$_CMDLINE" == *"${WORK_DIR}/nginx.conf"* ]] || _NGINX_PID=''
+  else
+    _NGINX_PID=''
+  fi
+  # 2) pidfile 缺失或不属于本实例时才 fork 扫描兜底
+  [ -n "$_NGINX_PID" ] || _NGINX_PID=$(ps -eo pid,args | awk -v p="${WORK_DIR}/nginx.conf" '$0 ~ p && /nginx: master/ {print $1; exit}')
+  [[ "$_NGINX_PID" =~ ^[0-9]+$ ]] || return 0
+  # TERM 让 master 自己回收 worker，无需逐个 kill -9，省掉枚举 worker 的额外进程
+  kill -TERM "$_NGINX_PID" 2>/dev/null
+  sleep 0.2
+  kill -0 "$_NGINX_PID" 2>/dev/null && kill -KILL "$_NGINX_PID" 2>/dev/null
+  return 0
 }
 
 # 让 nginx 进程与最终配置状态保持一致：需要则启动/热重载，不需要则停止
@@ -4173,7 +4190,6 @@ EOF
   rm -f ${WORK_DIR}/cert/cert.conf
 }
 
-# Nginx 配置文件
 # ==================== 动态订阅（按请求 Host 实时渲染） ====================
 # 设计原则：动态请求只读模板 + 写 stdout，绝不改写 list / 静态订阅 / 服务端配置。
 # 模板由 export_list(dynamic_template) 生成，直连节点地址写成三种占位符。
@@ -4196,7 +4212,7 @@ dynamic_fixed_domain() {
   [ -s "${ARGO_DAEMON_FILE}" ] && DAEMON_CONTENT=$(cat "${ARGO_DAEMON_FILE}" 2>/dev/null)
 
   # cloudflared --url 是临时隧道，域名会随进程变化，不能作为固定隧道 Host。
-  grep -q -- '--url' <<< "$DAEMON_CONTENT" && return 0
+  grep -qe '--url' <<< "$DAEMON_CONTENT" && return 0
 
   # Token / API 模式通常没有 tunnel.yml，ARGO_DOMAIN 是安装时保存的固定域名。
   if [ -n "$ARGO_DOMAIN" ] && [[ "$ARGO_DOMAIN" != *trycloudflare.com* ]]; then
@@ -4555,8 +4571,27 @@ export_nginx_conf_file() {
     ${PACKAGE_INSTALL[int]} nginx >/dev/null 2>&1
   fi
 
+  # worker 数量：`auto` 在 LXC 等容器里按宿主核数开出几十个进程，卸载/重启瞬间容易撞 fork EAGAIN。
+  # 这里按容器实际核数封顶；NGINX_WORKERS 可显式覆盖。订阅渲染负载很低，2-4 个足够。
+  local nginx_workers='' nginx_cap=4 nginx_pids_max=''
+  if [[ "${NGINX_WORKERS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    nginx_workers=$NGINX_WORKERS
+  else
+    # cgroup v2 → v1 依次探测；`max`/缺失（无限制）时不额外收紧
+    if [ -r /sys/fs/cgroup/pids.max ]; then
+      IFS= read -r nginx_pids_max < /sys/fs/cgroup/pids.max
+    elif [ -r /sys/fs/cgroup/pids/pids.max ]; then
+      IFS= read -r nginx_pids_max < /sys/fs/cgroup/pids/pids.max
+    fi
+    [[ "$nginx_pids_max" =~ ^[0-9]+$ ]] && [ "$nginx_pids_max" -lt 256 ] && nginx_cap=2
+    nginx_workers=$(nproc 2>/dev/null)
+    [[ "$nginx_workers" =~ ^[0-9]+$ ]] || nginx_workers=2
+    [ "$nginx_workers" -gt "$nginx_cap" ] && nginx_workers=$nginx_cap
+    [ "$nginx_workers" -lt 1 ] && nginx_workers=1
+  fi
+
   NGINX_CONF="user  root;
-worker_processes  auto;
+worker_processes  ${nginx_workers};
 
 error_log  /dev/null;
 pid        /var/run/nginx.pid;
@@ -6029,7 +6064,7 @@ fetch_quicktunnel_domain() {
 # 确保临时隧道已运行并取得当前域名。已运行的隧道直接复用域名，避免重复探测和启停。
 ensure_quicktunnel_domain() {
   [ "$IS_INSTALL" != 'dynamic_template' ] || return 0
-  [ -s "${ARGO_DAEMON_FILE}" ] && grep -q '\--url' "${ARGO_DAEMON_FILE}" 2>/dev/null || return 0
+  [ -s "${ARGO_DAEMON_FILE}" ] && grep -qe '--url' "${ARGO_DAEMON_FILE}" 2>/dev/null || return 0
   [ "$ARGO_RUNNING" = 'true' ] && [ -n "$ARGO_DOMAIN" ] && return 0
 
   if [ "$ARGO_RUNNING" != 'true' ]; then
@@ -7751,7 +7786,7 @@ version() {
   fi
 
   # 全部升级完成后统一处理：仅当升级过 Argo 且当前是临时隧道（--url）时，重启后隧道域名会变化，需重新获取并刷新节点信息；未升级 Argo 或为固定隧道（Token / Json）时域名不变，无需处理
-  if [ "${UPDATE[0],,}" = 'y' ] && grep -qs '\--url' ${ARGO_DAEMON_FILE} && cmd_systemctl status argo &>/dev/null; then
+  if [ "${UPDATE[0],,}" = 'y' ] && grep -qse '--url' ${ARGO_DAEMON_FILE} && cmd_systemctl status argo &>/dev/null; then
     fetch_quicktunnel_domain
     export_list
   fi
@@ -7795,7 +7830,7 @@ menu_setting() {
       cmd_systemctl enable argo
       sleep 2
       cmd_systemctl status argo &>/dev/null &&  info "\n Argo $(text 28) $(text 37) \n" || error "\n Argo $(text 28) $(text 38) \n"
-      grep -qs '\--url' ${ARGO_DAEMON_FILE} && fetch_quicktunnel_domain && export_list
+      grep -qse '--url' ${ARGO_DAEMON_FILE} && fetch_quicktunnel_domain && export_list
     }
 
     ACTION[4]() { change_argo; exit; }
@@ -8045,7 +8080,7 @@ for z in ${!ALL_PARAMETER[@]}; do
         cmd_systemctl enable argo
         sleep 2
         cmd_systemctl status argo &>/dev/null && info "\n Argo $(text 28) $(text 37) \n" || error "\n Argo $(text 28) $(text 38) \n"
-        grep -qs '\--url' ${ARGO_DAEMON_FILE} && fetch_quicktunnel_domain && export_list
+        grep -qse '--url' ${ARGO_DAEMON_FILE} && fetch_quicktunnel_domain && export_list
       fi
       exit 0
       ;;
